@@ -12,7 +12,7 @@ mx = pytest.importorskip("mlx.core")
 nn = pytest.importorskip("mlx.nn")
 from plamo_translate.servers.mlx.plamo3 import KVCache, Model, ModelArgs, rope_frequencies, rope_table  # noqa: E402
 from plamo_translate.servers.mlx.plamo3_metal import FastDecoder  # noqa: E402
-from plamo_translate.servers.mlx.plamo3_runtime import quantize  # noqa: E402
+from plamo_translate.servers.mlx.plamo3_runtime import Plamo3Translator, quantize  # noqa: E402
 
 metal = pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels require Apple Silicon")
 
@@ -228,6 +228,48 @@ def test_prompt_keeps_history_and_detects_direction():
 def test_prompt_rejects_invalid_messages(messages):
     with pytest.raises(ValueError):
         pfml3_prompt([message(content) for content in messages])
+
+
+class LetterDetokenizer:
+    def reset(self):
+        self.text, self.sent = "", 0
+
+    def add_token(self, token):
+        self.text += chr(ord("a") + token % 26)
+
+    def finalize(self):
+        pass
+
+    @property
+    def last_segment(self):
+        segment, self.sent = self.text[self.sent :], len(self.text)
+        return segment
+
+
+def tiny_translator(fast):
+    translator = object.__new__(Plamo3Translator)
+    translator.model = tiny_model("4bit")
+    translator.caches = translator.model.make_cache()
+    translator.fast = FastDecoder(translator.model) if fast else None
+    translator.tokenizer = SimpleNamespace(
+        encode=lambda text, add_special_tokens: [ord(c) % 64 for c in text],
+        detokenizer=LetterDetokenizer(),
+        eos_token_ids=set(),
+    )
+    return translator
+
+
+@metal
+@pytest.mark.parametrize("fast", [True, False])
+def test_interactive_turns_return_cached_buffers(fast):
+    # Each turn prefills a longer history; MLX kept every turn's buffers cached, over 60 MB after one turn here.
+    translator = tiny_translator(fast)
+    messages = []
+    for turn in range(1, 5):
+        messages += [message(f"input lang=English\n{'Sentence. ' * 10 * turn}"), message("output lang=Japanese\n")]
+        messages[-1].content += "".join(segment.text for segment in translator.stream(messages, max_tokens=8))
+        # Completion handlers may still return a few kilobytes of temporaries after the clear.
+        assert mx.get_cache_memory() < 2**20
 
 
 def test_plamo3_checkpoints_are_recognized_locally_and_on_the_hub(tmp_path, monkeypatch):

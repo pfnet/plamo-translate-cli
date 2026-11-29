@@ -205,5 +205,8 @@ class Plamo3Translator:
                     yield Segment(detokenizer.last_segment)
             finally:
                 tokens.close()
+                # Each request prefills a longer history than the last, so most of its buffers have new sizes. MLX
+                # kept every earlier turn's buffers cached as well: 20 interactive turns left 31 GB.
+                mx.clear_cache()
             detokenizer.finalize()
             yield Segment(detokenizer.last_segment, finish_reason)
