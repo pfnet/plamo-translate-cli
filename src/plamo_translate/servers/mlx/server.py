@@ -34,6 +34,14 @@ from plamo_translate.servers.utils import (
 logger = logging.getLogger(__name__)
 
 
+def prompt_cache_enabled() -> bool:
+    """Whether PLaMo 3 requests reuse the keys and values of the prefix they share with the previous one."""
+    value = os.getenv("PLAMO_TRANSLATE_CLI_PROMPT_CACHE", "1")
+    if value not in ("0", "1"):
+        raise ValueError(f"PLAMO_TRANSLATE_CLI_PROMPT_CACHE must be 0 or 1, not {value!r}")
+    return value == "1"
+
+
 class PLaMoTranslateServer(FastMCP):
     """PLaMo Translate Server using FastMCP."""
 
@@ -50,6 +58,8 @@ class PLaMoTranslateServer(FastMCP):
 
         # Set environment variables to switch if it shows progress bars for loading models or not
         self.show_progress = show_progress
+        # Read before loading the model, so that an invalid value fails at once.
+        self.prompt_cache = prompt_cache_enabled()
 
         model, tokenizer, sampler, logits_processors = self.load_model()
         self.model = model
@@ -138,6 +148,7 @@ class PLaMoTranslateServer(FastMCP):
                     prefill_step,
                     sampler=None if greedy else self.sampler,
                     logits_processors=self.logits_processors,
+                    reuse=self.prompt_cache,
                 )
             else:
                 prompt = self.tokenizer.apply_chat_template(  # type:ignore[call-arg]

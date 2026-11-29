@@ -1,5 +1,6 @@
 """PLaMo 3 model, kernels and prompts on a tiny random model; no checkpoint is needed."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -7,12 +8,14 @@ import numpy as np
 import pytest
 
 from plamo_translate.servers.mlx.pfml3 import is_plamo3_checkpoint, pfml3_prompt
+from plamo_translate.servers.utils import Message, TranslateRequest
 
 mx = pytest.importorskip("mlx.core")
 nn = pytest.importorskip("mlx.nn")
 from plamo_translate.servers.mlx.plamo3 import KVCache, Model, ModelArgs, rope_frequencies, rope_table  # noqa: E402
 from plamo_translate.servers.mlx.plamo3_metal import FastDecoder  # noqa: E402
-from plamo_translate.servers.mlx.plamo3_runtime import Plamo3Translator, quantize  # noqa: E402
+from plamo_translate.servers.mlx import server as server_module  # noqa: E402
+from plamo_translate.servers.mlx.plamo3_runtime import Plamo3Translator, Segment, quantize  # noqa: E402
 
 metal = pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels require Apple Silicon")
 
@@ -424,6 +427,35 @@ def test_abandoned_and_failed_requests_leave_a_consistent_cache(monkeypatch):
     with pytest.raises(RuntimeError):
         list(translator.stream(messages, max_tokens=8))
     assert translator.cached_tokens == []
+
+
+def mlx_server(monkeypatch, load):
+    monkeypatch.setattr(server_module, "find_free_port", lambda: 30000)
+    monkeypatch.setattr(server_module.PLaMoTranslateServer, "load_model", load)
+    return server_module.PLaMoTranslateServer("ERROR")
+
+
+@pytest.mark.parametrize("value, reuse", [(None, True), ("1", True), ("0", False)])
+def test_server_reuses_prompts_unless_disabled(monkeypatch, value, reuse):
+    if value is None:
+        monkeypatch.delenv("PLAMO_TRANSLATE_CLI_PROMPT_CACHE", raising=False)
+    else:
+        monkeypatch.setenv("PLAMO_TRANSLATE_CLI_PROMPT_CACHE", value)
+    options = []
+    translator = object.__new__(Plamo3Translator)
+    translator.stream = lambda *args, **kwargs: options.append(kwargs) or iter([Segment("こんにちは。", "stop")])
+    server = mlx_server(monkeypatch, lambda self: (translator, None, None, []))
+    request = TranslateRequest(
+        messages=[Message(role="user", content="Hello.")], source_language="English", target_language="Japanese"
+    )
+    assert asyncio.run(server.translate(request, False, SimpleNamespace(request_id="1"))) == "こんにちは。"
+    assert options[0]["reuse"] is reuse
+
+
+def test_server_rejects_an_invalid_prompt_cache_setting_before_loading(monkeypatch):
+    monkeypatch.setenv("PLAMO_TRANSLATE_CLI_PROMPT_CACHE", "false")
+    with pytest.raises(ValueError, match="must be 0 or 1"):
+        mlx_server(monkeypatch, lambda self: pytest.fail("the model was loaded"))
 
 
 def test_plamo3_checkpoints_are_recognized_locally_and_on_the_hub(tmp_path, monkeypatch):
