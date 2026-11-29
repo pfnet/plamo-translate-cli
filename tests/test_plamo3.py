@@ -246,17 +246,50 @@ class LetterDetokenizer:
         return segment
 
 
-def tiny_translator(fast):
+class RoundTripDetokenizer(LetterDetokenizer):
+    """Text that the tiny tokenizer encodes back into the same tokens, as real output usually does."""
+
+    def add_token(self, token):
+        self.text += chr(64 + token)
+
+
+def tiny_translator(fast, window=8, detokenizer=LetterDetokenizer):
     translator = object.__new__(Plamo3Translator)
-    translator.model = tiny_model("4bit")
+    translator.model = tiny_model("4bit", window=window)
     translator.caches = translator.model.make_cache()
     translator.fast = FastDecoder(translator.model) if fast else None
+    translator.cached_tokens = []
     translator.tokenizer = SimpleNamespace(
         encode=lambda text, add_special_tokens: [ord(c) % 64 for c in text],
-        detokenizer=LetterDetokenizer(),
+        detokenizer=detokenizer(),
         eos_token_ids=set(),
     )
     return translator
+
+
+def encode(translator, messages):
+    return translator.tokenizer.encode(pfml3_prompt(messages), add_special_tokens=False)
+
+
+def translate_turn(translator, messages, text, **options):
+    messages += [message(f"input lang=English\n{text}"), message("output lang=Japanese\n")]
+    messages[-1].content += "".join(segment.text for segment in translator.stream(messages, max_tokens=8, **options))
+
+
+def next_logits(translator, prompt, reuse):
+    """Scores for the token after `prompt`, prefilling it after the cached prefix or from the start."""
+    if not reuse:
+        translator.cached_tokens = []
+    shared = translator._rewind(prompt)
+    translator.model.prefill(prompt[shared:-1], translator.caches)
+    logits = translator._logits(mx.array(prompt[-1:], dtype=mx.uint32))
+    mx.eval(logits)
+    translator.cached_tokens = []
+    return np.array(logits), shared
+
+
+def shared_length(a, b):
+    return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
 
 
 @metal
@@ -270,6 +303,127 @@ def test_interactive_turns_return_cached_buffers(fast):
         messages[-1].content += "".join(segment.text for segment in translator.stream(messages, max_tokens=8))
         # Completion handlers may still return a few kilobytes of temporaries after the clear.
         assert mx.get_cache_memory() < 2**20
+
+
+@metal
+@pytest.mark.parametrize("fast", [True, False])
+def test_follow_up_turns_prefill_only_new_tokens(fast, monkeypatch):
+    translator = tiny_translator(fast, window=1024, detokenizer=RoundTripDetokenizer)
+    prefilled = []
+    prefill = translator.model.prefill
+    monkeypatch.setattr(translator.model, "prefill", lambda ids, *rest: prefill(prefilled.append(ids) or ids, *rest))
+    messages = []
+    translate_turn(translator, messages, "First sentence.")
+    first = encode(translator, messages[:-1] + [message("output lang=Japanese\n")])
+    # Greedy decoding fed the prompt and all but the last of its eight tokens.
+    assert translator.cached_tokens[: len(first)] == first and len(translator.cached_tokens) == len(first) + 7
+    held = len(translator.cached_tokens)
+    translate_turn(translator, messages, "Second sentence.")
+    second = encode(translator, messages[:-1] + [message("output lang=Japanese\n")])
+    assert prefilled[-1] == second[held:-1]
+
+    messages += [message("input lang=English\nThird sentence."), message("output lang=Japanese\n")]
+    third = encode(translator, messages)
+    reused, shared = next_logits(translator, third, reuse=True)
+    assert shared == len(second) + 7
+    np.testing.assert_allclose(reused, next_logits(translator, third, reuse=False)[0], atol=0.08)
+
+
+@metal
+@pytest.mark.parametrize("fast", [True, False])
+def test_rewinds_to_the_tokens_shared_with_the_new_prompt(fast):
+    # The returned text encodes into other tokens, so the cache goes back to the first prompt and a little more.
+    translator = tiny_translator(fast, window=1024)
+    messages = []
+    translate_turn(translator, messages, "First sentence.")
+    first = encode(translator, messages[:-1] + [message("output lang=Japanese\n")])
+    held = len(translator.cached_tokens)
+    messages += [message("input lang=English\nSecond sentence."), message("output lang=Japanese\n")]
+    second = encode(translator, messages)
+    reused, shared = next_logits(translator, second, reuse=True)
+    assert len(first) <= shared < held
+    np.testing.assert_allclose(reused, next_logits(translator, second, reuse=False)[0], atol=0.08)
+
+
+@metal
+@pytest.mark.parametrize("fast", [True, False])
+def test_wrapped_windows_rewind_one_token_at_most(fast):
+    translator = tiny_translator(fast, window=8)
+    messages = []
+    translate_turn(translator, messages, "First sentence.")
+    held = list(translator.cached_tokens)
+    assert len(held) > 8
+    messages += [message("input lang=English\nSecond sentence."), message("output lang=Japanese\n")]
+    assert next_logits(translator, encode(translator, messages), reuse=True)[1] == 0
+
+    translate_turn(translator, [], "First sentence.")
+    held = list(translator.cached_tokens)
+    changed = held[:-1] + [(held[-1] + 1) % 64, 5, 6]
+    reused, shared = next_logits(translator, changed, reuse=True)
+    assert shared == len(held) - 1
+    np.testing.assert_allclose(reused, next_logits(translator, changed, reuse=False)[0], atol=0.08)
+
+
+@metal
+@pytest.mark.parametrize("fast", [True, False])
+def test_unrelated_requests_share_only_a_common_prefix(fast):
+    translator = tiny_translator(fast, window=1024, detokenizer=RoundTripDetokenizer)
+    session = []
+    translate_turn(translator, session, "A long first sentence.")
+    held = list(translator.cached_tokens)
+    other = [message("input lang=Japanese\nこんにちは"), message("output lang=English\n")]
+    "".join(segment.text for segment in translator.stream(other, max_tokens=8))
+    other_prompt = encode(translator, other)
+    assert translator.cached_tokens[: len(other_prompt)] == other_prompt
+
+    session += [message("input lang=English\nSecond sentence."), message("output lang=Japanese\n")]
+    prompt = encode(translator, session)
+    expected = shared_length(translator.cached_tokens, prompt)
+    assert expected < len(held)
+    reused, shared = next_logits(translator, prompt, reuse=True)
+    assert shared == expected
+    np.testing.assert_allclose(reused, next_logits(translator, prompt, reuse=False)[0], atol=0.08)
+
+
+@metal
+@pytest.mark.parametrize("fast", [True, False])
+@pytest.mark.parametrize("sampled", [False, True])
+@pytest.mark.parametrize("finish", ["stop", "length"])
+def test_cached_tokens_are_exactly_the_tokens_fed(fast, sampled, finish):
+    translator = tiny_translator(fast, window=1024)
+    if finish == "stop":
+        translator.tokenizer.eos_token_ids = set(range(64))
+    messages = [message("input lang=English\nHello."), message("output lang=Japanese\n")]
+    prompt = encode(translator, messages)
+    sampler = (lambda logprobs: mx.argmax(logprobs, axis=-1)) if sampled else None
+    segments = list(translator.stream(messages, max_tokens=3, sampler=sampler))
+    assert segments[-1].finish_reason == finish
+    # Greedy decoding feeds each token before the caller sees it, EOS included; sampling only feeds tokens it
+    # continues from. Neither feeds the last token a limited translation ends with.
+    expected = {("stop", False): 1, ("stop", True): 0, ("length", False): 2, ("length", True): 2}[finish, sampled]
+    assert translator.caches[0].offset == len(translator.cached_tokens) == len(prompt) + expected
+    assert translator.cached_tokens[: len(prompt)] == prompt
+
+
+@metal
+def test_abandoned_and_failed_requests_leave_a_consistent_cache(monkeypatch):
+    translator = tiny_translator(True, window=1024)
+    messages = [message("input lang=English\nHello."), message("output lang=Japanese\n")]
+    prompt = encode(translator, messages)
+    stream = translator.stream(messages, max_tokens=8)
+    next(stream), next(stream)
+    stream.close()
+    assert translator.cached_tokens[: len(prompt)] == prompt
+    assert len(translator.cached_tokens) == translator.caches[0].offset
+
+    def failing(token, limit):
+        yield 1
+        raise RuntimeError("command buffer failed")
+
+    monkeypatch.setattr(translator, "_greedy", failing)
+    with pytest.raises(RuntimeError):
+        list(translator.stream(messages, max_tokens=8))
+    assert translator.cached_tokens == []
 
 
 def test_plamo3_checkpoints_are_recognized_locally_and_on_the_hub(tmp_path, monkeypatch):

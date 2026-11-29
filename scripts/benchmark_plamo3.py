@@ -58,7 +58,8 @@ def main():
             start = time.perf_counter()
             first = None
             chunks = []
-            for segment in translator.stream(messages, args.max_tokens):
+            # Repeated runs would otherwise reuse the first run's prefill.
+            for segment in translator.stream(messages, args.max_tokens, reuse=False):
                 first = first or time.perf_counter()
                 chunks.append(segment.text)
             end = time.perf_counter()

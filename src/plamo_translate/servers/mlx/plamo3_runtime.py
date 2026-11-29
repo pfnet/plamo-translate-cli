@@ -122,6 +122,8 @@ class Plamo3Translator:
         if self.fast is not None and not self._kernels_agree():
             logger.warning("Metal kernels disagree with MLX on this GPU; using the slower plain implementation")
             self.fast = None
+        # Tokens whose keys and values the caches hold, in order; empty when their contents are unknown.
+        self.cached_tokens: list[int] = []
 
     def _kernels_agree(self) -> bool:
         """The kernels assume GPU details (SIMD width, in-place writes) that may vary by chip; compare two steps."""
@@ -136,6 +138,22 @@ class Plamo3Translator:
                 mx.eval(step, [(cache.keys, cache.values) for cache in self.caches])
             results.append(step)
         return mx.max(mx.abs(results[0] - results[1])).item() <= SELF_CHECK_TOLERANCE
+
+    def _rewind(self, prompt: list[int]) -> int:
+        """Keep the cached prefix `prompt` starts with, short of its last token; return its length."""
+        held = len(self.cached_tokens)
+        shared = 0
+        for cached, token in zip(self.cached_tokens, prompt[:-1]):
+            if cached != token:
+                break
+            shared += 1
+        # Sliding-window layers keep their last `window` entries in a ring. Once it has wrapped, going back more
+        # than one token would need entries that later tokens overwrote.
+        if shared < held - 1 and any(cache.window and held > cache.capacity for cache in self.caches):
+            shared = 0
+        for cache in self.caches:
+            cache.offset = shared
+        return shared
 
     def _logits(self, token: mx.array) -> mx.array:
         if self.fast is not None:
@@ -181,32 +199,52 @@ class Plamo3Translator:
         prefill_step: int = 512,
         sampler: Callable | None = None,
         logits_processors: list[Callable] | None = None,
+        reuse: bool = True,
     ) -> Iterator[Segment]:
-        """Yield text as it decodes. Without a sampler or processors, decode greedily on the GPU."""
+        """Yield text as it decodes. Without a sampler or processors, decode greedily on the GPU.
+
+        Interactive turns resend the whole history; with `reuse`, only the tokens after the longest prefix the
+        caches hold from the previous request are prefilled.
+        """
         prompt = self.tokenizer.encode(pfml3_prompt(messages), add_special_tokens=False)
         detokenizer = self.tokenizer.detokenizer
         detokenizer.reset()
         with wired_limit(self.model):
-            for cache in self.caches:
-                cache.reset()
-            self.model.prefill(prompt[:-1], self.caches, prefill_step)
+            if not reuse:
+                self.cached_tokens = []
+            shared = self._rewind(prompt)
+            self.cached_tokens = []
+            self.model.prefill(prompt[shared:-1], self.caches, prefill_step)
             start = mx.array(prompt[-1:], dtype=mx.uint32)
             if sampler is None and not logits_processors:
                 tokens = self._greedy(start, max_tokens)
             else:
                 tokens = self._sampled(start, prompt, max_tokens, sampler, logits_processors or [])
             finish_reason = "length"
+            generated = []
+            settled = False
             try:
                 for token in tokens:
+                    generated.append(token)
                     if token in self.tokenizer.eos_token_ids:
                         finish_reason = "stop"
                         break
                     detokenizer.add_token(token)
                     yield Segment(detokenizer.last_segment)
+                settled = True
+            except GeneratorExit:
+                settled = True
+                raise
             finally:
                 tokens.close()
-                # Each request prefills a longer history than the last, so most of its buffers have new sizes. MLX
-                # kept every earlier turn's buffers cached as well: 20 interactive turns left 31 GB.
+                # Every dispatched step fed the prompt or a token already returned: greedy decoding also feeds the
+                # last one, sampling does not. After an error the caches' contents are unknown.
+                fed = prompt + generated
+                held = self.caches[0].offset
+                if settled and held <= len(fed):
+                    self.cached_tokens = fed[:held]
+                # Requests prefill prompts of different lengths, so most of their buffers have new sizes. MLX kept
+                # every earlier request's buffers cached as well: 20 interactive turns left 31 GB.
                 mx.clear_cache()
             detokenizer.finalize()
             yield Segment(detokenizer.last_segment, finish_reason)

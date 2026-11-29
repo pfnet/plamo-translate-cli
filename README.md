@@ -437,6 +437,8 @@ Already quantized checkpoints such as the MLX-4bit release are rejected before t
 
 `--precision 4bit` (default) and `bf16` run on fused Metal kernels; `bf16` computes in FP16, which keeps more mantissa bits than BF16. Other precisions use plain MLX ops. On startup one decoded step is compared with plain MLX ops, and the server falls back to them with a warning if the kernels disagree. With `English|Japanese` the direction is chosen from the source text, since PLaMo 3 needs an explicit target language.
 
+Interactive mode sends the whole history with each request. The MLX server keeps the previous request's keys and values, and prefills only the tokens after the longest prefix that the new prompt shares with them. Its sliding-window layers keep the last 2,048 tokens. Once a request has passed that length, the server can go back at most one token, so a prompt that shares less is prefilled from the start.
+
 Measurements and limitations are in the [benchmark summary](benchmarks/plamo3_mlx_20261104/README.md). Reproduce them with:
 
 ```sh
