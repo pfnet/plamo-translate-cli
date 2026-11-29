@@ -244,7 +244,10 @@ class Plamo3Translator:
                 if settled and held <= len(fed):
                     self.cached_tokens = fed[:held]
                 # Requests prefill prompts of different lengths, so most of their buffers have new sizes. MLX kept
-                # every earlier request's buffers cached as well: 20 interactive turns left 31 GB.
+                # every earlier request's buffers cached as well: 20 interactive turns left 31 GB. Finished command
+                # buffers can release their inputs after `mx.eval` returns: under GPU load, up to 10 MB were cached
+                # again after the clear unless it waited for them.
+                mx.synchronize()
                 mx.clear_cache()
             detokenizer.finalize()
             yield Segment(detokenizer.last_segment, finish_reason)
