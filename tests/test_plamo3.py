@@ -268,7 +268,7 @@ def test_interactive_turns_return_cached_buffers(fast):
     for turn in range(1, 5):
         messages += [message(f"input lang=English\n{'Sentence. ' * 10 * turn}"), message("output lang=Japanese\n")]
         messages[-1].content += "".join(segment.text for segment in translator.stream(messages, max_tokens=8))
-        # Completion handlers may still return a few kilobytes of temporaries after the clear.
+        # 0 bytes in practice, even under GPU load; 1 MB is far below what a turn left on main.
         assert mx.get_cache_memory() < 2**20
 
 
