@@ -518,6 +518,7 @@ The patch is only needed for PLaMo 2. It fixes a loader bug: when layer 0 is Mam
 dimension to zero, silently disabling RoPE. The patch restores the attention head dimension.
 An unpatched runtime can produce fluent translations with missing paragraphs even with F16 weights.
 The backend rejects a runtime that reports `n_rot = 0`, so use this build rather than Homebrew's for PLaMo 2.
+The build leaves out llama-server's web UI, which the CLI does not use, so it downloads nothing from Hugging Face.
 
 Official PLaMo 3 GGUFs need no conversion. To convert other PLaMo 2 or PLaMo 3 checkpoints, convert the original
 local weights once; the original model directory is read only:
