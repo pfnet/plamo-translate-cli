@@ -1,6 +1,6 @@
 [project]
 name = "plamo-translate"
-version = "1.2.0"
+version = "1.2.1"
 description = "A command-line interface for local translation powered by plamo-3-translate-2b, a PFN™ translation model"
 readme = "README.md"
 authors = [
