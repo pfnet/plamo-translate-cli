@@ -437,6 +437,8 @@ Already quantized checkpoints such as the MLX-4bit release are rejected before t
 
 `--precision 4bit` (default) and `bf16` run on fused Metal kernels; `bf16` computes in FP16, which keeps more mantissa bits than BF16. Other precisions use plain MLX ops. On startup one decoded step is compared with plain MLX ops, and the server falls back to them with a warning if the kernels disagree. With `English|Japanese` the direction is chosen from the source text, since PLaMo 3 needs an explicit target language.
 
+Interactive mode sends the whole history with each request. The MLX server keeps the previous request's keys and values, and prefills only the tokens after the longest prefix that the new prompt shares with them. Its sliding-window layers keep the last 2,048 tokens. Once a request has passed that length, the server can go back at most one token, so a prompt that shares less is prefilled from the start. Set `PLAMO_TRANSLATE_CLI_PROMPT_CACHE=0` to prefill every request from the start.
+
 Measurements and limitations are in the [benchmark summary](benchmarks/plamo3_mlx_20261104/README.md). Reproduce them with:
 
 ```sh
@@ -619,6 +621,7 @@ You can configure the following parameters using environment variables:
 - `PLAMO_TRANSLATE_CLI_PRECISION`: Explicit weight precision, equivalent to `--precision`.
 - `PLAMO_TRANSLATE_CLI_OPTIMIZE`: PLaMo 2 only. Set to `1` to opt in to the experimental decode convolution (default: `0`; correctness fixes are always enabled).
 - `PLAMO_TRANSLATE_CLI_PREFILL_STEP_SIZE`: Prompt chunk size (default: 512).
+- `PLAMO_TRANSLATE_CLI_PROMPT_CACHE`: PLaMo 3 on MLX only. Set to `0` to prefill every request from the start instead of reusing the keys and values of the prefix it shares with the previous request (default: `1`).
 - `PLAMO_MAX_TOKENS`: Maximum generated tokens (default: 32768). Reaching this limit reports an incomplete translation error.
 - `PLAMO_TRANSLATE_CLI_TEMP`: Sets the temperature for text generation.
 - `PLAMO_TRANSLATE_CLI_TOP_P`: Sets the top-p (nucleus) sampling probability.
