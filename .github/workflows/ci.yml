@@ -179,12 +179,20 @@ jobs:
         with:
           name: wheel
           path: dist
+      # llama.cpp builds its CPU backend with -march=native. A build cached on another runner CPU can stop with
+      # SIGILL here, so the cache key names the CPU's model and flags.
+      - name: Identify the runner's CPU
+        if: runner.os == 'Linux'
+        id: cpu
+        run: |
+          grep -m1 '^model name' /proc/cpuinfo
+          echo "key=$(grep -m2 -E '^(model name|flags)' /proc/cpuinfo | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - name: Cache the llama.cpp checkout and build
         if: runner.os == 'Linux'
         uses: actions/cache@v4
         with:
           path: .local/llama.cpp
-          key: ${{ runner.os }}-llama-cpp-${{ hashFiles('scripts/build_llama_cpp.sh', 'scripts/patches/*') }}
+          key: ${{ runner.os }}-llama-cpp-${{ steps.cpu.outputs.key }}-${{ hashFiles('scripts/build_llama_cpp.sh', 'scripts/patches/*') }}
       - name: Build llama.cpp with the pinned script
         if: runner.os == 'Linux'
         run: |
