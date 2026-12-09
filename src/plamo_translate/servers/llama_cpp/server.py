@@ -327,4 +327,4 @@ class PLaMoTranslateServer(FastMCP):
                     chunks.append(text)
                     if stream:
                         await context.report_progress(progress=len(chunks), total=None, message=text)
-            return "" if stream else "".join(chunks)
+            return "".join(chunks)
