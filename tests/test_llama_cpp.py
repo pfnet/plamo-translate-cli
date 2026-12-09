@@ -421,11 +421,10 @@ def test_mcp_translation_stream_and_batch(monkeypatch, tmp_path, stream, archite
     context = AsyncMock()
     result = asyncio.run(server.translate(request(), stream, context))
     assert sent[0]["prompt"].startswith("<|plamo:tag|>dataset" if architecture == "plamo3" else "<|plamo:op|>dataset")
+    assert result == "こんにちは。"
     if stream:
-        assert result == ""
         assert "".join(call.kwargs["message"] for call in context.report_progress.call_args_list) == "こんにちは。"
     else:
-        assert result == "こんにちは。"
         context.report_progress.assert_not_called()
 
 
@@ -753,3 +752,32 @@ def test_mcp_tool_errors_reach_client(monkeypatch, tmp_path, stream):
 
     with pytest.raises(RuntimeError, match="truncated"):
         asyncio.run(run())
+
+
+def test_mcp_stream_returns_translation_without_progress_callback(monkeypatch):
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from mcp.types import TextContent
+
+    monkeypatch.setattr(LlamaCppRuntime, "start", lambda self: None)
+    monkeypatch.setattr("plamo_translate.servers.llama_cpp.server.find_free_port", lambda: 30000)
+    server = PLaMoTranslateServer("ERROR", LlamaCppOptions("model.gguf"))
+    server.runtime.url = "http://test"
+    server.runtime.architecture = "plamo3"
+    events = [{"content": "こんにちは", "stop": False}, {"content": "。", "stop": True}]
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        "plamo_translate.servers.llama_cpp.server.httpx.AsyncClient",
+        lambda **kwargs: client_type(transport=transport(events)),
+    )
+
+    async def call_tool():
+        async with create_connected_server_and_client_session(server) as session:
+            return await session.call_tool(
+                "plamo-translate",
+                arguments={"request": request().model_dump(), "stream": True},
+            )
+
+    result = asyncio.run(call_tool())
+    assert not result.isError
+    assert isinstance(result.content[0], TextContent)
+    assert result.content[0].text == "こんにちは。"
