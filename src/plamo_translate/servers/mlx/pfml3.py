@@ -140,7 +140,11 @@ def pfml3_prompt(messages: list, bos: bool = True) -> str:
         else:
             if source is None:
                 raise ValueError("Each translation must follow its source text")
-            target = _code(language) if language else _opposite(source, source_language)
+            target = (
+                _code(language)
+                if language and language != AUTO_DIRECTION
+                else _opposite(source, source_language)
+            )
             parts.append(f"{TAG}output{KEY}lang{VAL}{target}{MSG}{text}")
             source = None
     if kind != "output" or not parts[-1].endswith(MSG):
